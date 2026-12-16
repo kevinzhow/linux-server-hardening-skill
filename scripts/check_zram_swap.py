@@ -264,9 +264,10 @@ def parse_zramswap_enabled(text):
     return enabled
 
 
-def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config):
+def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config, mem_total_bytes=None):
     zram_swaps = [swap for swap in swaps if swap["isZram"]]
     disk_swaps = [swap for swap in swaps if not swap["isZram"]]
+    disk_swap_bytes = sum(swap["sizeBytes"] for swap in disk_swaps)
     has_active_zram = bool(zram_swaps)
     has_generator = bool(config["zramGeneratorDevices"])
     has_zramswap = bool(config["zramswapDefaultEnabled"])
@@ -316,6 +317,13 @@ def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config):
             "code": "dual_zram_managers_detected",
             "severity": "warning",
             "message": "Both systemd-zram-generator and /etc/default/zramswap appear enabled; use only one manager.",
+        })
+
+    if swaps_known and disk_swaps and mem_total_bytes is not None and disk_swap_bytes < mem_total_bytes:
+        findings.append({
+            "code": "disk_swap_below_ram",
+            "severity": "warning",
+            "message": "Active disk swap is smaller than physical RAM; size backing disk swap to at least 1x RAM for a safety valve when zram fills.",
         })
 
     if not findings:
@@ -452,13 +460,35 @@ def collect(read_text=read_file, list_dir=list_entries, run=run_command):
     checks.append({"check": "memory-pressure", "status": "ok" if psi_text is not None else "unavailable"})
     memory_pressure = parse_memory_pressure(psi_text)
 
+    if swaps_known:
+        zram_swap_bytes = sum(swap["sizeBytes"] for swap in swaps if swap["isZram"])
+        disk_swap_bytes = sum(swap["sizeBytes"] for swap in swaps if not swap["isZram"])
+        total_swap_bytes = zram_swap_bytes + disk_swap_bytes
+    else:
+        zram_swap_bytes = None
+        disk_swap_bytes = None
+        total_swap_bytes = None
+
     config = _collect_config(read_text, list_dir, checks)
-    findings = evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config)
+    findings = evaluate_findings(
+        swaps,
+        swaps_known,
+        zswap_enabled,
+        vm,
+        config,
+        mem_total_bytes=memory["memTotalBytes"],
+    )
     status = "warning" if any(item["severity"] == "warning" for item in findings) else "ok"
 
     return {
         "readOnly": True,
         "memory": memory,
+        "swapSummary": {
+            "memTotalBytes": memory["memTotalBytes"],
+            "diskSwapBytes": disk_swap_bytes,
+            "zramSwapBytes": zram_swap_bytes,
+            "totalSwapBytes": total_swap_bytes,
+        },
         "swaps": swaps,
         "zramDevices": zram_devices,
         "zswapEnabled": zswap_enabled,
