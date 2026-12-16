@@ -25,13 +25,13 @@ def healthy_files():
         '/proc/meminfo': (
             'MemTotal:       16777216 kB\n'
             'MemAvailable:   10485760 kB\n'
-            'SwapTotal:      12582912 kB\n'
-            'SwapFree:       10485760 kB\n'
+            'SwapTotal:      25165824 kB\n'
+            'SwapFree:       24117248 kB\n'
         ),
         '/proc/swaps': (
             'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
             '/dev/zram0                              partition\t8388608\t\t1048576\t\t100\n'
-            '/swap.img                               file\t\t4194304\t\t0\t\t-1\n'
+            '/swap.img                               file\t\t16777216\t0\t\t-1\n'
         ),
         '/sys/block/zram0/disksize': '8589934592\n',
         '/sys/block/zram0/comp_algorithm': 'lzo lzo-rle lz4 [zstd]\n',
@@ -99,6 +99,12 @@ class ZramSwapCheckTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertEqual(self.finding_codes(result), ['ok'])
         self.assertEqual(result['memory']['memTotalBytes'], 16777216 * 1024)
+        self.assertEqual(result['swapSummary'], {
+            'memTotalBytes': 16777216 * 1024,
+            'diskSwapBytes': 16777216 * 1024,
+            'zramSwapBytes': 8388608 * 1024,
+            'totalSwapBytes': 25165824 * 1024,
+        })
         self.assertEqual(len(result['swaps']), 2)
         self.assertEqual(result['swaps'][0]['sizeBytes'], 8388608 * 1024)
         self.assertTrue(result['swaps'][0]['isZram'])
@@ -181,6 +187,70 @@ class ZramSwapCheckTests(unittest.TestCase):
         self.assertFalse(zramswap_disabled['config']['zramswapDefaultEnabled'])
         self.assertEqual(zramswap_disabled['status'], 'ok')
         self.assertNotIn('dual_zram_managers_detected', self.finding_codes(zramswap_disabled))
+
+    def test_disk_swap_below_ram_warns(self):
+        for disk_kb in (4194304, 2097152):
+            with self.subTest(disk_kb=disk_kb):
+                files = healthy_files()
+                files['/proc/swaps'] = (
+                    'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                    '/dev/zram0                              partition\t8388608\t\t1048576\t\t100\n'
+                    f'/swap.img                               file\t\t{disk_kb}\t\t0\t\t-1\n'
+                )
+                result = self.collect(files, healthy_dirs())
+                self.assertEqual(result['status'], 'warning')
+                self.assertIn('disk_swap_below_ram', self.finding_codes(result))
+                self.assertEqual(result['swapSummary'], {
+                    'memTotalBytes': 16777216 * 1024,
+                    'diskSwapBytes': disk_kb * 1024,
+                    'zramSwapBytes': 8388608 * 1024,
+                    'totalSwapBytes': (8388608 + disk_kb) * 1024,
+                })
+
+    def test_disk_swap_at_or_above_ram_is_ok(self):
+        for mem_kb in (16777216, 15728640):
+            with self.subTest(mem_kb=mem_kb):
+                files = healthy_files()
+                files['/proc/meminfo'] = (
+                    f'MemTotal:       {mem_kb} kB\n'
+                    'MemAvailable:   10485760 kB\n'
+                    'SwapTotal:      25165824 kB\n'
+                    'SwapFree:       24117248 kB\n'
+                )
+                result = self.collect(files, healthy_dirs())
+                self.assertEqual(result['status'], 'ok')
+                self.assertNotIn('disk_swap_below_ram', self.finding_codes(result))
+                self.assertEqual(result['swapSummary']['memTotalBytes'], mem_kb * 1024)
+                self.assertEqual(result['swapSummary']['diskSwapBytes'], 16777216 * 1024)
+
+    def test_zram_only_host_does_not_trigger_disk_swap_below_ram(self):
+        files = healthy_files()
+        files['/proc/swaps'] = (
+            'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            '/dev/zram0                              partition\t8388608\t\t1048576\t\t100\n'
+        )
+        result = self.collect(files, healthy_dirs())
+        self.assertEqual(result['status'], 'ok')
+        self.assertNotIn('disk_swap_below_ram', self.finding_codes(result))
+        self.assertEqual(result['swapSummary'], {
+            'memTotalBytes': 16777216 * 1024,
+            'diskSwapBytes': 0,
+            'zramSwapBytes': 8388608 * 1024,
+            'totalSwapBytes': 8388608 * 1024,
+        })
+
+    def test_unavailable_swaps_leaves_swap_summary_fields_null(self):
+        files = {
+            '/proc/meminfo': 'MemTotal:       16777216 kB\n',
+        }
+        result = self.collect(files=files, dirs={}, replies={})
+        self.assertNotIn('disk_swap_below_ram', self.finding_codes(result))
+        self.assertEqual(result['swapSummary'], {
+            'memTotalBytes': 16777216 * 1024,
+            'diskSwapBytes': None,
+            'zramSwapBytes': None,
+            'totalSwapBytes': None,
+        })
 
     def test_graceful_fallback_when_zswap_psi_sysfs_and_tools_absent(self):
         result = self.collect(files={}, dirs={}, replies={})

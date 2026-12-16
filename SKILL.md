@@ -10,7 +10,7 @@ Start with read-only evidence from the named host. Select the relevant work:
 
 - **Crash, freeze, boot or recovery:** read [the supplied recovery guide](references/unattended-recovery-source.md), applying the qualifications below.
 - **Disable automatic sleep:** use the optional [sleep policy procedure](references/automatic-sleep.md). Report both desktop-session and system-layer results.
-- **Memory pressure or zram swap:** run `python3 scripts/check_zram_swap.py`. It reads swap, zram, zswap, and VM sysctl state without changing the host. Interpret and apply authorized changes using [the zram swap guide](references/zram-swap.md).
+- **Memory pressure, swap, or cgroup v2 limits:** run `python3 scripts/check_zram_swap.py`. It reads swap, zram, zswap, and VM sysctl state without changing the host. Interpret and apply authorized zram, backing disk swapfile sizing, and systemd cgroup v2 memory/swap policy changes using [the zram swap guide](references/zram-swap.md).
 - **Wi-Fi or unexplained disconnections:** run `python3 scripts/check_wifi_environment.py`. It reads current and cached radio information, without rescanning or changing connections. Interpret the result using [the Wi-Fi procedure](references/wifi-6ghz.md).
 
 A request to create, inspect or copy this skill does not authorize changing this machine. During host work, apply only the changes the user has authorized; existing authorization remains valid. Before any intentional panic, reboot or disconnecting change, the scope must include that named host and interruption. Preserve its current access path, configuration backups and rollback steps. Do not disable services or a working recovery mechanism merely because an example does so.

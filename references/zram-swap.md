@@ -34,6 +34,7 @@ Interpret the checker findings before editing configuration:
 | `zram_priority_not_above_disk_swap` | A zram swap priority is less than or equal to disk swap priority | Set `swap-priority = 100` so zram fills before disk swap. |
 | `page_cluster_nonzero_with_zram` | `vm.page-cluster` is greater than `0` while zram is active | Set `vm.page-cluster = 0` to disable swap readahead for random 4 KiB zram access. |
 | `dual_zram_managers_detected` | Both `systemd-zram-generator` and `/etc/default/zramswap` appear enabled | Remove or disable one manager so they do not race over `/dev/zram0`. |
+| `disk_swap_below_ram` | Active disk swap exists and `diskSwapBytes < memTotalBytes` (zram-only hosts without disk swap do not trigger this) | Resize or replace the backing disk swapfile so total disk swap is at least `1x` physical RAM at low priority (`pri=-1`). |
 
 ## Choose one zram manager
 
@@ -70,13 +71,92 @@ Choose `zram-size` and `compression-algorithm` for the host workload:
 
 Check `/sys/module/zswap/parameters/enabled`. If it prints `Y` or `1`, disable `zswap` in the kernel command line by adding `zswap.enabled=0` to the bootloader configuration, then regenerate the bootloader config and plan a reboot window. For an immediate runtime change on an authorized host, write `0` to `/sys/module/zswap/parameters/enabled` only if you also make the boot parameter persistent.
 
-## Disk swap coexistence and hibernation
+## Disk swap sizing, coexistence, and hibernation
 
-zram lives in volatile RAM, so it cannot store a hibernation image for `resume=`. Keep a disk swapfile or swap partition if the host needs hibernation or a safety valve for cold, incompressible pages.
+zram lives in volatile RAM, so it cannot store a hibernation image for `resume=`. Keep a backing disk swapfile or swap partition if the host needs hibernation or a safety valve for cold, incompressible pages.
+
+### Backing disk swapfile sizing policy
+
+Size the backing disk swapfile or swap partition to at least `1x` physical RAM (for example, `16 GiB` on a `16 GiB` host) and assign it a low priority (`pri=-1` in `/etc/fstab`) below `zram0` (`swap-priority = 100`).
+
+Tiny default swapfiles such as `512 MiB` or `2 GiB` fill immediately once zram saturates with cold or incompressible pages (model weights, encrypted buffers, or media streams). When the backing swapfile is too small, the kernel loses its overflow valve and triggers abrupt OOM kills instead of paging cold memory out cleanly.
 
 - Set disk swap priority lower than zram (for example, `pri=-1` in `/etc/fstab` against zram `swap-priority = 100`).
 - Optionally configure `writeback-device = /dev/...` in `[zram0]` on kernels built with `CONFIG_ZRAM_WRITEBACK` to push idle or incompressible pages to backing storage.
-- On cgroup v2 hosts, remember that `memory.swap.max` limits total swap usage across zram and disk swap combined. Verify container and systemd slice limits before relying on zram for burst headroom.
+- On `ext4` and `xfs`, create the swapfile with `fallocate -l <size> /swapfile` (fall back to `dd if=/dev/zero` only if the filesystem rejects `fallocate`). On `btrfs`, create the swapfile with `btrfs filesystem mkswapfile --size <size> /swapfile` or set `chattr +C` on an empty file before writing it, so copy-on-write and compression stay disabled.
+
+Back up `/etc/fstab` before changing disk swap. On an authorized host with sufficient free disk space (`df -h /`), create and enable a `16 GiB` backing swapfile on `ext4` or `xfs`:
+
+```bash
+sudo cp -a /etc/fstab /etc/fstab.bak.$(date +%Y%m%d%H%M%S)
+sudo fallocate -l 16G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon -p -1 /swapfile
+```
+
+Persist the swapfile in `/etc/fstab` (replace any existing entry for an older, smaller swapfile before deactivating and removing the old file):
+
+```fstab
+/swapfile none swap sw,pri=-1 0 0
+```
+
+Verify active swap priority, total backing swap size, and `fstab` syntax:
+
+```bash
+swapon --show --bytes
+sudo findmnt --verify --tab-file /etc/fstab
+python3 scripts/check_zram_swap.py
+```
+
+To roll back a newly added `/swapfile`, disable it, remove the file, and restore the `/etc/fstab` backup:
+
+```bash
+sudo swapoff /swapfile
+sudo rm -f /swapfile
+sudo cp -a /etc/fstab.bak.<timestamp> /etc/fstab
+swapon --show
+```
+
+## Systemd cgroup v2 memory and swap policy
+
+On cgroup v2 hosts, `MemorySwapMax` (`memory.swap.max`) caps zram and disk swap combined. The kernel does not separate compressed RAM swap from disk swap inside a unit's swap accounting. Setting an arbitrary cap such as `MemorySwapMax=1G` discards the host's zram capacity for that service and causes premature swap saturation or OOM kills even when gigabytes of zram and backing disk swap remain free.
+
+Choose unit memory limits by host class:
+
+- **Dedicated single-service or heavy-model worker hosts** (such as AI/ML inference or GPU worker servers): reserve about `2.5` to `3 GiB` (roughly `20%` of RAM) for the kernel, SSH, monitoring, and VPN so the host stays reachable under load. Set `MemoryHigh` around `70%` to `75%` of RAM (for example, `11G` on a `15` to `16 GiB` host), `MemoryMax` around `80%` of RAM (for example, `12G` on a `15` to `16 GiB` host), and `MemorySwapMax` equal to `MemoryMax` (for example, `12G`, or matching the host swap budget) instead of a `1G` cap.
+- **Shared multi-tenant or development hosts**: keep tighter per-job or per-slice `MemoryMax` caps sized to each workload so one job cannot starve peers, while aligning `MemorySwapMax` with workload headroom instead of hardcoding `1G` when zram is available.
+
+Back up any existing drop-in before editing. Create `/etc/systemd/system/<service>.service.d/memory.conf` for a dedicated worker on a `15` to `16 GiB` host:
+
+```ini
+[Service]
+MemoryHigh=11G
+MemoryMax=12G
+MemorySwapMax=12G
+```
+
+Reload systemd and apply the drop-in (restart the service only when authorized for a service interruption, or apply live with `systemctl set-property` where appropriate):
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart <service>.service
+```
+
+Verify the effective cgroup v2 limits on the running unit:
+
+```bash
+systemctl show -p MemoryHigh -p MemoryMax -p MemorySwapMax <service>.service
+```
+
+To roll back the drop-in, remove `/etc/systemd/system/<service>.service.d/memory.conf` (or restore its backup), reload systemd, and restart the unit when authorized:
+
+```bash
+sudo rm -f /etc/systemd/system/<service>.service.d/memory.conf
+sudo systemctl daemon-reload
+sudo systemctl restart <service>.service
+systemctl show -p MemoryHigh -p MemoryMax -p MemorySwapMax <service>.service
+```
 
 ## Tune VM sysctl parameters
 
@@ -135,4 +215,4 @@ sudo sysctl --system
 swapon --show
 ```
 
-Sources: [Linux kernel zram documentation](https://docs.kernel.org/admin-guide/blockdev/zram.html), [systemd-zram-generator](https://github.com/systemd/zram-generator), [Linux kernel VM sysctl documentation](https://docs.kernel.org/admin-guide/sysctl/vm.html).
+Sources: [Linux kernel zram documentation](https://docs.kernel.org/admin-guide/blockdev/zram.html), [systemd-zram-generator](https://github.com/systemd/zram-generator), [Linux kernel VM sysctl documentation](https://docs.kernel.org/admin-guide/sysctl/vm.html), [systemd.resource-control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html).
