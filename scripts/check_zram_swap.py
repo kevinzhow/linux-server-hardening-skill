@@ -11,6 +11,7 @@ import subprocess
 ZRAM_DEVICE_RE = re.compile(r"^/dev/zram\d+$")
 ZRAM_BLOCK_RE = re.compile(r"^zram\d+$")
 ZRAM_SECTION_RE = re.compile(r"^\[(zram\d+)\]$")
+TTM_PAGE_SIZE_BYTES = 4096
 
 
 def read_file(path):
@@ -24,6 +25,15 @@ def read_file(path):
 def list_entries(path):
     try:
         return sorted(os.listdir(path))
+    except OSError:
+        return None
+
+
+def read_symlink(path):
+    try:
+        if not os.path.islink(path):
+            return None
+        return os.path.realpath(path)
     except OSError:
         return None
 
@@ -264,7 +274,18 @@ def parse_zramswap_enabled(text):
     return enabled
 
 
-def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config, mem_total_bytes=None):
+def _parse_sysctl_bool(text):
+    if text is None:
+        return None
+    normalized = text.strip()
+    if normalized == "1":
+        return True
+    if normalized == "0":
+        return False
+    return None
+
+
+def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config, mem_total_bytes=None, ttm=None):
     zram_swaps = [swap for swap in swaps if swap["isZram"]]
     disk_swaps = [swap for swap in swaps if not swap["isZram"]]
     disk_swap_bytes = sum(swap["sizeBytes"] for swap in disk_swaps)
@@ -272,10 +293,24 @@ def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config, mem_total_b
     has_generator = bool(config["zramGeneratorDevices"])
     has_zramswap = bool(config["zramswapDefaultEnabled"])
     has_any_config = has_generator or has_zramswap
+    is_masked = bool(config.get("zramGeneratorMasked"))
 
     findings = []
 
-    if not has_active_zram and not has_any_config:
+    if not has_active_zram and is_masked and not has_any_config:
+        if swaps_known and not disk_swaps:
+            findings.append({
+                "code": "no_swap",
+                "severity": "warning",
+                "message": "zram-generator is masked and no backing disk swap is active; configure a disk swapfile of at least 1x RAM.",
+            })
+        else:
+            findings.append({
+                "code": "zram_intentionally_masked",
+                "severity": "info",
+                "message": "zram-generator is intentionally masked to /dev/null; relying on backing disk swap.",
+            })
+    elif not has_active_zram and not has_any_config:
         findings.append({
             "code": "no_zram_configured",
             "severity": "warning",
@@ -326,7 +361,23 @@ def evaluate_findings(swaps, swaps_known, zswap_enabled, vm, config, mem_total_b
             "message": "Active disk swap is smaller than physical RAM; size backing disk swap to at least 1x RAM for a safety valve when zram fills.",
         })
 
-    if not findings:
+    if ttm and ttm.get("present"):
+        pages_limit = ttm.get("pagesLimit")
+        pct = ttm.get("pagesLimitPctOfMemTotal")
+        if pages_limit == 0 or (pct is not None and pct <= 55.0):
+            findings.append({
+                "code": "ttm_pages_limit_default",
+                "severity": "info",
+                "message": (
+                    "TTM pages_limit is at or near the kernel default (50% of MemTotal). "
+                    "On unified-memory GPU inference hosts, raise ttm.pages_limit and "
+                    "ttm.page_pool_size to avoid starving GPU memory allocations."
+                ),
+            })
+
+    has_warning = any(item["severity"] == "warning" for item in findings)
+    has_masked_info = any(item["code"] == "zram_intentionally_masked" for item in findings)
+    if not has_warning and not has_masked_info:
         findings.append({
             "code": "ok",
             "severity": "ok",
@@ -383,22 +434,35 @@ def _collect_zram_devices(read_text, list_dir, run, checks):
     return []
 
 
-def _collect_config(read_text, list_dir, checks):
+def _collect_config(read_text, list_dir, read_link, checks):
     generator_files = []
     generator_devices = []
 
-    candidate_paths = ["/etc/systemd/zram-generator.conf"]
+    etc_path = "/etc/systemd/zram-generator.conf"
+    vendor_path = "/usr/lib/systemd/zram-generator.conf"
+    zram_generator_masked = read_link(etc_path) == "/dev/null"
+    vendor_text = read_text(vendor_path)
+    vendor_present = vendor_text is not None
+
+    candidate_entries = []
+    if not zram_generator_masked:
+        etc_text = read_text(etc_path)
+        if etc_text is not None:
+            candidate_entries.append((etc_path, etc_text))
+        elif vendor_present:
+            candidate_entries.append((vendor_path, vendor_text))
+
     dropin_dir = "/etc/systemd/zram-generator.conf.d"
     dropin_entries = list_dir(dropin_dir)
     if dropin_entries is not None:
         for entry in dropin_entries:
             if entry.endswith(".conf"):
-                candidate_paths.append(f"{dropin_dir}/{entry}")
+                path = f"{dropin_dir}/{entry}"
+                content = read_text(path)
+                if content is not None:
+                    candidate_entries.append((path, content))
 
-    for path in candidate_paths:
-        content = read_text(path)
-        if content is None:
-            continue
+    for path, content in candidate_entries:
         generator_files.append(path)
         for device in parse_zram_generator_devices(content):
             if device not in generator_devices:
@@ -412,12 +476,77 @@ def _collect_config(read_text, list_dir, checks):
     return {
         "zramGeneratorFiles": generator_files,
         "zramGeneratorDevices": generator_devices,
+        "zramGeneratorMasked": zram_generator_masked,
+        "vendorZramGeneratorPresent": vendor_present,
         "zramswapDefaultPresent": zramswap_present,
         "zramswapDefaultEnabled": zramswap_enabled,
     }
 
 
-def collect(read_text=read_file, list_dir=list_entries, run=run_command):
+def _collect_ttm(read_text, list_dir, mem_total_bytes, checks):
+    pages_limit_text = read_text("/sys/module/ttm/parameters/pages_limit")
+    page_pool_size_text = read_text("/sys/module/ttm/parameters/page_pool_size")
+    present = (
+        pages_limit_text is not None
+        or page_pool_size_text is not None
+        or list_dir("/sys/module/ttm") is not None
+    )
+    if not present:
+        checks.append({"check": "ttm-parameters", "status": "unavailable"})
+        return {
+            "present": False,
+            "pagesLimit": None,
+            "pagesLimitBytes": None,
+            "pagePoolSize": None,
+            "pagePoolSizeBytes": None,
+            "pagesLimitPctOfMemTotal": None,
+        }
+
+    checks.append({"check": "ttm-parameters", "status": "ok"})
+    pages_limit = _parse_int(pages_limit_text)
+    page_pool_size = _parse_int(page_pool_size_text)
+
+    if pages_limit is not None and pages_limit > 0:
+        pages_limit_bytes = pages_limit * TTM_PAGE_SIZE_BYTES
+        pages_limit_pct = (
+            round((pages_limit_bytes / mem_total_bytes) * 100, 1)
+            if mem_total_bytes
+            else None
+        )
+    else:
+        pages_limit_bytes = None
+        pages_limit_pct = None
+
+    if page_pool_size is not None and page_pool_size > 0:
+        page_pool_size_bytes = page_pool_size * TTM_PAGE_SIZE_BYTES
+    else:
+        page_pool_size_bytes = None
+
+    return {
+        "present": True,
+        "pagesLimit": pages_limit,
+        "pagesLimitBytes": pages_limit_bytes,
+        "pagePoolSize": page_pool_size,
+        "pagePoolSizeBytes": page_pool_size_bytes,
+        "pagesLimitPctOfMemTotal": pages_limit_pct,
+    }
+
+
+def _collect_ip_nonlocal_bind(read_text, checks):
+    ipv4 = _parse_sysctl_bool(read_text("/proc/sys/net/ipv4/ip_nonlocal_bind"))
+    ipv6 = _parse_sysctl_bool(read_text("/proc/sys/net/ipv6/ip_nonlocal_bind"))
+    readable = sum(1 for value in (ipv4, ipv6) if value is not None)
+    status = "ok" if readable == 2 else ("partial" if readable == 1 else "unavailable")
+    checks.append({"check": "ip-nonlocal-bind", "status": status})
+    return {
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+    }
+
+
+def collect(read_text=read_file, list_dir=list_entries, run=run_command, read_link=None):
+    if read_link is None:
+        read_link = read_symlink if read_text is read_file else (lambda _path: None)
     checks = []
 
     meminfo_text = read_text("/proc/meminfo")
@@ -469,7 +598,9 @@ def collect(read_text=read_file, list_dir=list_entries, run=run_command):
         disk_swap_bytes = None
         total_swap_bytes = None
 
-    config = _collect_config(read_text, list_dir, checks)
+    config = _collect_config(read_text, list_dir, read_link, checks)
+    ttm = _collect_ttm(read_text, list_dir, memory["memTotalBytes"], checks)
+    ip_nonlocal_bind = _collect_ip_nonlocal_bind(read_text, checks)
     findings = evaluate_findings(
         swaps,
         swaps_known,
@@ -477,6 +608,7 @@ def collect(read_text=read_file, list_dir=list_entries, run=run_command):
         vm,
         config,
         mem_total_bytes=memory["memTotalBytes"],
+        ttm=ttm,
     )
     status = "warning" if any(item["severity"] == "warning" for item in findings) else "ok"
 
@@ -495,6 +627,8 @@ def collect(read_text=read_file, list_dir=list_entries, run=run_command):
         "vm": vm,
         "memoryPressure": memory_pressure,
         "config": config,
+        "ttm": ttm,
+        "ipNonlocalBind": ip_nonlocal_bind,
         "status": status,
         "findings": findings,
         "limitations": [
