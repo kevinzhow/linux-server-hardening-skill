@@ -1,7 +1,7 @@
 ---
 name: linux-server-hardening
 description: >-
-  Diagnose and improve unattended Linux host reliability: crash evidence, panic recovery, watchdogs, boot stalls, optional automatic-sleep prevention, compressed zram swap checks and setup, and read-only Wi-Fi 6 GHz environment checks. Use for a Linux host that goes offline or needs unattended recovery, not for general application debugging.
+  Diagnose and improve unattended Linux host reliability: crash evidence, panic recovery, watchdogs, boot stalls, optional automatic-sleep prevention, workload-aware zram and swap checks, unified-memory GPU TTM pool tuning, overlay VPN non-local bind fixes, and read-only Wi-Fi 6 GHz environment checks. Use for a Linux host that goes offline or needs unattended recovery, not for general application debugging.
 ---
 
 # Keep an unattended Linux host reachable
@@ -10,7 +10,8 @@ Start with read-only evidence from the named host. Select the relevant work:
 
 - **Crash, freeze, boot or recovery:** read [the supplied recovery guide](references/unattended-recovery-source.md), applying the qualifications below.
 - **Disable automatic sleep:** use the optional [sleep policy procedure](references/automatic-sleep.md). Report both desktop-session and system-layer results.
-- **Memory pressure, swap, or cgroup v2 limits:** run `python3 scripts/check_zram_swap.py`. It reads swap, zram, zswap, and VM sysctl state without changing the host. Interpret and apply authorized zram, backing disk swapfile sizing, and systemd cgroup v2 memory/swap policy changes using [the zram swap guide](references/zram-swap.md).
+- **Memory pressure, swap, or cgroup v2 limits:** run `python3 scripts/check_zram_swap.py`. It reads swap, zram, zswap, VM sysctl, TTM pool, and non-local bind state without changing the host. Interpret and apply authorized workload-aware zram policy (including zram-disabled inference hosts and `systemd-zram-generator` masking), backing disk swapfile sizing, and cgroup v2 file-page-cache memory limits using [the zram swap guide](references/zram-swap.md).
+- **Unified-memory GPU pools, transient scratch, or overlay VPN bind races:** read [the unified-memory GPU guide](references/unified-gpu-memory.md) for Intel `xe` and `ttm` pool tuning (`ttm.pages_limit` and `ttm.page_pool_size`), RAM `tmpfs` scratch guidance, and `ip_nonlocal_bind` fixes for container boot races.
 - **Wi-Fi or unexplained disconnections:** run `python3 scripts/check_wifi_environment.py`. It reads current and cached radio frequencies plus active NetworkManager Wi-Fi `band` and `powersave` policy without rescanning or changing connections. When 6 GHz is detected and the active Wi-Fi profile is not already locked to 5 GHz, ask the user to confirm applying a 5 GHz band lock (`802-11-wireless.band a`) per [the Wi-Fi procedure](references/wifi-6ghz.md). Never modify connections silently.
 
 A request to create, inspect or copy this skill does not authorize changing this machine. During host work, apply only the changes the user has authorized; existing authorization remains valid. Before any intentional panic, reboot or disconnecting change, the scope must include that named host and interruption. Preserve its current access path, configuration backups and rollback steps. Do not disable services or a working recovery mechanism merely because an example does so.
