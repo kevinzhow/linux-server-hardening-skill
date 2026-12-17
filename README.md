@@ -11,7 +11,7 @@ python3 scripts/check_wifi_environment.py
 python3 scripts/check_zram_swap.py
 ```
 
-The Wi-Fi checker distinguishes active connections, cached access points, and adapter capabilities. It suggests a 5 GHz stability trial when 6 GHz is observed. It does not scan, change connections, or print network names or credentials.
+The Wi-Fi checker (`scripts/check_wifi_environment.py`) distinguishes active connections, cached access points, adapter capabilities, and active NetworkManager `band` and `powersave` policy. When 6 GHz is observed and the active Wi-Fi profile is not locked to 5 GHz, the skill asks the user to confirm applying a 5 GHz band lock (`802-11-wireless.band a`). It does not scan, change connections, or print network names, BSSIDs, UUIDs, or credentials.
 
 The zram checker (`scripts/check_zram_swap.py`) reads `/proc/meminfo`, `/proc/swaps`, zram sysfs, `zswap` state, VM sysctls, memory pressure, and zram config files without modifying the host. See [references/zram-swap.md](references/zram-swap.md) for zram setup, backing disk swapfile sizing (`>= 1x` RAM at `pri=-1`), systemd cgroup v2 memory/swap policy, tuning, and rollback guidance. Host configuration changes require the user's authorization.
 
