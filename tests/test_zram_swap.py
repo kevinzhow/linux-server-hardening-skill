@@ -57,9 +57,10 @@ def healthy_dirs():
 
 
 class ZramSwapCheckTests(unittest.TestCase):
-    def collect(self, files, dirs=None, replies=None):
+    def collect(self, files, dirs=None, replies=None, links=None):
         dirs = {} if dirs is None else dirs
         replies = {} if replies is None else replies
+        links = {} if links is None else links
         self.commands = []
 
         def read_text(path):
@@ -67,6 +68,9 @@ class ZramSwapCheckTests(unittest.TestCase):
 
         def list_dir(path):
             return dirs.get(path)
+
+        def read_link(path):
+            return links.get(path)
 
         def run(args):
             self.commands.append(tuple(args))
@@ -78,7 +82,7 @@ class ZramSwapCheckTests(unittest.TestCase):
                 'output': value or '',
             }
 
-        result = zram.collect(read_text=read_text, list_dir=list_dir, run=run)
+        result = zram.collect(read_text=read_text, list_dir=list_dir, run=run, read_link=read_link)
         for command in self.commands:
             prog = command[0]
             if prog in MUTATING_TOKENS:
@@ -327,6 +331,167 @@ class ZramSwapCheckTests(unittest.TestCase):
         self.assertEqual(result['zramDevices'][0]['algorithm'], 'lzo-rle')
         self.assertEqual(result['zramDevices'][0]['memUsedMaxBytes'], 1200000)
         self.assertEqual(result['zramDevices'][0]['compressionRatio'], 2.0)
+
+    def test_masked_zram_generator_with_full_disk_swap_is_ok(self):
+        files = {
+            '/proc/meminfo': 'MemTotal:       16777216 kB\n',
+            '/proc/swaps': (
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                '/swapfile                               file\t\t16777216\t0\t\t-2\n'
+            ),
+            '/sys/module/zswap/parameters/enabled': 'N\n',
+            '/proc/sys/vm/page-cluster': '3\n',
+            '/usr/lib/systemd/zram-generator.conf': '[zram0]\nzram-size = ram / 2\n',
+        }
+        result = self.collect(
+            files=files,
+            dirs={'/sys/block': ['nvme0n1']},
+            links={'/etc/systemd/zram-generator.conf': '/dev/null'},
+        )
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['config']['zramGeneratorMasked'])
+        self.assertTrue(result['config']['vendorZramGeneratorPresent'])
+        self.assertEqual(result['config']['zramGeneratorFiles'], [])
+        self.assertEqual(result['config']['zramGeneratorDevices'], [])
+        codes = self.finding_codes(result)
+        self.assertIn('zram_intentionally_masked', codes)
+        self.assertNotIn('no_zram_configured', codes)
+        self.assertNotIn('zram_configured_but_inactive', codes)
+        self.assertNotIn('disk_swap_below_ram', codes)
+
+    def test_masked_zram_generator_with_disk_swap_below_ram_warns(self):
+        files = {
+            '/proc/meminfo': 'MemTotal:       16777216 kB\n',
+            '/proc/swaps': (
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                '/swapfile                               file\t\t8388608\t\t0\t\t-2\n'
+            ),
+            '/usr/lib/systemd/zram-generator.conf': '[zram0]\nzram-size = ram / 2\n',
+        }
+        result = self.collect(
+            files=files,
+            dirs={'/sys/block': ['nvme0n1']},
+            links={'/etc/systemd/zram-generator.conf': '/dev/null'},
+        )
+        self.assertEqual(result['status'], 'warning')
+        codes = self.finding_codes(result)
+        self.assertIn('disk_swap_below_ram', codes)
+        self.assertIn('zram_intentionally_masked', codes)
+
+    def test_masked_zram_generator_with_zero_swap_warns_no_swap(self):
+        files = {
+            '/proc/meminfo': 'MemTotal:       16777216 kB\n',
+            '/proc/swaps': 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n',
+            '/usr/lib/systemd/zram-generator.conf': '[zram0]\nzram-size = ram / 2\n',
+        }
+        result = self.collect(
+            files=files,
+            dirs={'/sys/block': ['nvme0n1']},
+            links={'/etc/systemd/zram-generator.conf': '/dev/null'},
+        )
+        self.assertEqual(result['status'], 'warning')
+        codes = self.finding_codes(result)
+        self.assertIn('no_swap', codes)
+        self.assertNotIn('no_zram_configured', codes)
+        self.assertNotIn('zram_configured_but_inactive', codes)
+
+    def test_unmasked_vendor_zram_generator_active_and_inactive(self):
+        active_files = healthy_files()
+        active_files.pop('/etc/systemd/zram-generator.conf')
+        active_files['/usr/lib/systemd/zram-generator.conf'] = '[zram0]\nzram-size = ram / 2\n'
+        active = self.collect(active_files, healthy_dirs())
+        self.assertEqual(active['status'], 'ok')
+        self.assertEqual(self.finding_codes(active), ['ok'])
+        self.assertTrue(active['config']['vendorZramGeneratorPresent'])
+        self.assertFalse(active['config']['zramGeneratorMasked'])
+        self.assertEqual(
+            active['config']['zramGeneratorFiles'],
+            ['/usr/lib/systemd/zram-generator.conf'],
+        )
+        self.assertEqual(active['config']['zramGeneratorDevices'], ['zram0'])
+
+        inactive_files = {
+            '/proc/swaps': 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n',
+            '/usr/lib/systemd/zram-generator.conf': '[zram0]\nzram-size = ram / 2\n',
+        }
+        inactive = self.collect(inactive_files, {'/sys/block': []})
+        self.assertEqual(inactive['status'], 'warning')
+        self.assertTrue(inactive['config']['vendorZramGeneratorPresent'])
+        self.assertFalse(inactive['config']['zramGeneratorMasked'])
+        self.assertIn('zram_configured_but_inactive', self.finding_codes(inactive))
+
+    def test_ttm_absent_leaves_fields_null_without_finding(self):
+        result = self.collect(healthy_files(), healthy_dirs())
+        self.assertEqual(result['ttm'], {
+            'present': False,
+            'pagesLimit': None,
+            'pagesLimitBytes': None,
+            'pagePoolSize': None,
+            'pagePoolSizeBytes': None,
+            'pagesLimitPctOfMemTotal': None,
+        })
+        self.assertNotIn('ttm_pages_limit_default', self.finding_codes(result))
+        check_statuses = {item['check']: item['status'] for item in result['checks']}
+        self.assertEqual(check_statuses['ttm-parameters'], 'unavailable')
+
+    def test_ttm_default_zero_pages_limit_emits_info_without_warning(self):
+        files = healthy_files()
+        files['/sys/module/ttm/parameters/pages_limit'] = '0\n'
+        files['/sys/module/ttm/parameters/page_pool_size'] = '0\n'
+        result = self.collect(files, healthy_dirs())
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['ttm']['present'])
+        self.assertEqual(result['ttm']['pagesLimit'], 0)
+        self.assertIsNone(result['ttm']['pagesLimitBytes'])
+        self.assertEqual(result['ttm']['pagePoolSize'], 0)
+        self.assertIsNone(result['ttm']['pagePoolSizeBytes'])
+        self.assertIsNone(result['ttm']['pagesLimitPctOfMemTotal'])
+        codes = self.finding_codes(result)
+        self.assertIn('ttm_pages_limit_default', codes)
+        self.assertIn('ok', codes)
+        ttm_finding = next(f for f in result['findings'] if f['code'] == 'ttm_pages_limit_default')
+        self.assertEqual(ttm_finding['severity'], 'info')
+
+    def test_ttm_raised_pages_limit_and_pool_size_clean(self):
+        files = healthy_files()
+        files['/proc/meminfo'] = (
+            'MemTotal:       16032768 kB\n'
+            'MemAvailable:   10485760 kB\n'
+            'SwapTotal:      25165824 kB\n'
+            'SwapFree:       24117248 kB\n'
+        )
+        files['/sys/module/ttm/parameters/pages_limit'] = '3145728\n'
+        files['/sys/module/ttm/parameters/page_pool_size'] = '2097152\n'
+        result = self.collect(files, healthy_dirs())
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['ttm'], {
+            'present': True,
+            'pagesLimit': 3145728,
+            'pagesLimitBytes': 3145728 * 4096,
+            'pagePoolSize': 2097152,
+            'pagePoolSizeBytes': 2097152 * 4096,
+            'pagesLimitPctOfMemTotal': 78.5,
+        })
+        self.assertNotIn('ttm_pages_limit_default', self.finding_codes(result))
+        self.assertEqual(self.finding_codes(result), ['ok'])
+
+    def test_ip_nonlocal_bind_values_are_informational_only(self):
+        cases = [
+            ('both_enabled', {'/proc/sys/net/ipv4/ip_nonlocal_bind': '1\n', '/proc/sys/net/ipv6/ip_nonlocal_bind': '1\n'}, {'ipv4': True, 'ipv6': True}, 'ok'),
+            ('both_disabled', {'/proc/sys/net/ipv4/ip_nonlocal_bind': '0\n', '/proc/sys/net/ipv6/ip_nonlocal_bind': '0\n'}, {'ipv4': False, 'ipv6': False}, 'ok'),
+            ('ipv4_only', {'/proc/sys/net/ipv4/ip_nonlocal_bind': '1\n'}, {'ipv4': True, 'ipv6': None}, 'partial'),
+            ('absent', {}, {'ipv4': None, 'ipv6': None}, 'unavailable'),
+        ]
+        for label, extra, expected, expected_check in cases:
+            with self.subTest(case=label):
+                files = healthy_files()
+                files.update(extra)
+                result = self.collect(files, healthy_dirs())
+                self.assertEqual(result['ipNonlocalBind'], expected)
+                self.assertEqual(result['status'], 'ok')
+                self.assertEqual(self.finding_codes(result), ['ok'])
+                check_statuses = {item['check']: item['status'] for item in result['checks']}
+                self.assertEqual(check_statuses['ip-nonlocal-bind'], expected_check)
 
     def test_cli_default_and_json_flag_print_valid_json(self):
         fake_payload = {'readOnly': True, 'status': 'ok', 'findings': []}
