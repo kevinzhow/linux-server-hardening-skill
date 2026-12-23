@@ -1,14 +1,14 @@
 ---
 name: linux-server-hardening
 description: >-
-  Diagnose and improve unattended Linux host reliability: crash evidence, panic recovery, watchdogs, boot stalls, optional automatic-sleep prevention, workload-aware zram and swap checks, unified-memory GPU TTM pool tuning, overlay VPN non-local bind fixes, and read-only Wi-Fi hardening checks. Use for a Linux host that goes offline or needs unattended recovery, not for general application debugging.
+  Diagnose and improve unattended Linux host reliability with mandatory NVMe stability and pstore crash recovery checks (check_nvme_health.py), panic recovery, watchdogs, boot stalls, optional automatic-sleep prevention, workload-aware zram and swap checks, unified-memory GPU TTM pool tuning, overlay VPN non-local bind fixes, and read-only Wi-Fi hardening checks. Use for a Linux host that goes offline or needs unattended recovery, not for general application debugging.
 ---
 
 # Keep an unattended Linux host reachable
 
 Start with read-only evidence from the named host. Select the relevant work:
 
-- **Crash, freeze, boot or recovery:** read [the supplied recovery guide](references/unattended-recovery-source.md), applying the qualifications below.
+- **Crash, freeze, boot, NVMe stability, or recovery:** run `python3 scripts/check_nvme_health.py` first. It checks NVMe and PCIe stability boot parameters, the `nvme_core` host memory buffer typo, known DRAM-less NVMe controller IDs, panic sysctls, GRUB drop-ins and `GRUB_RECORDFAIL_TIMEOUT`, `pstore` crash artifacts, and recent AER, NVMe, and DMAR journal errors without changing the host. Then follow [the unattended recovery and NVMe stability guide](references/unattended-recovery-source.md).
 - **Disable automatic sleep:** use the optional [sleep policy procedure](references/automatic-sleep.md). Report both desktop-session and system-layer results.
 - **Memory pressure, swap, or cgroup v2 limits:** run `python3 scripts/check_zram_swap.py`. It reads swap, zram, zswap, VM sysctl, TTM pool, and non-local bind state without changing the host. Interpret and apply authorized workload-aware zram policy (including zram-disabled inference hosts and `systemd-zram-generator` masking), backing disk swapfile sizing, and cgroup v2 file-page-cache memory limits using [the zram swap guide](references/zram-swap.md).
 - **Unified-memory GPU pools, transient scratch, or overlay VPN bind races:** read [the unified-memory GPU guide](references/unified-gpu-memory.md) for Intel `xe` and `ttm` pool tuning (`ttm.pages_limit` and `ttm.page_pool_size`), RAM `tmpfs` scratch guidance, and `ip_nonlocal_bind` fixes for container boot races.
@@ -16,16 +16,24 @@ Start with read-only evidence from the named host. Select the relevant work:
 
 A request to create, inspect or copy this skill does not authorize changing this machine. During host work, apply only the changes the user has authorized; existing authorization remains valid. Before any intentional panic, reboot or disconnecting change, the scope must include that named host and interruption. Preserve its current access path, configuration backups and rollback steps. Do not disable services or a working recovery mechanism merely because an example does so.
 
-## Recovery guide: evidence and limits
+## Mandatory headless NVMe and recovery baseline
 
-The attached source is preserved verbatim for traceability. It contains observations from specific mini PCs, not guarantees for every Linux host. Use these qualifications when following it:
+Every headless Linux host requires the read-only check (`python3 scripts/check_nvme_health.py`) and the baseline below. Keep configuration backups and rollback steps before applying authorized changes:
 
-- A journal gap or truncated log alone does **not** prove a shutdown, power loss or kernel hang. Check boot identity, persistent logging, suspend/resume records and independent observations; distinguish an inaccessible network from a stopped machine. Do not infer current state from an old investigation.
-- Read `/sys/fs/pstore` **and** the effective `systemd-pstore` storage directory, commonly `/var/lib/systemd/pstore`. Files may be flat, compressed or kernel-named; do not require the source's `*/dmesg.txt` layout. Firmware/kernel support decides whether a backend exists; an empty directory does not prove there was no crash.
-- Check the host's actual panic/kexec path and `crash_kexec_post_notifiers` setting. Do not assume one fixed ordering, or disable a tested kdump setup by default. Mark an untested capture kernel as unverified; a successful service start is not dump evidence.
-- Inventory `/dev/watchdog*` and `/sys/class/watchdog/*/identity`. A loaded module or systemd timeout alone does not prove a bound, functioning hardware watchdog. A software watchdog has different failure coverage.
-- Apply only supported sysctl keys. Panic-on-oops/lockup choices trade availability for integrity and can cause reboot loops; leave healthy-machine stalls and optional storage unmodified unless the evidence and authorized policy justify a change.
-- Treat NVMe/APST and firmware observations as hypotheses until the affected host provides evidence. Preserve existing boot arguments and service-critical mount dependencies. Do not call a mitigation a proven root cause.
+- **NVMe and PCIe kernel command line:** set `nvme_core.default_ps_max_latency_us=0` (disables APST), `nvme.max_host_mem_size_mb=0` (disables HMB), `pcie_aspm=off` (disables PCIe ASPM), and `pcie_port_pm=off` (disables PCIe port runtime PM).
+- **Avoid the silent-ignore HMB typo:** pass `nvme.max_host_mem_size_mb=0`, not `nvme_core.max_host_mem_size_mb=0`. The kernel ignores the `nvme_core.` spelling with no boot error, so HMB remains enabled.
+- **GRUB drop-in append rule:** in `/etc/default/grub.d/*.cfg`, always append with `GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT} ..."` so earlier drop-ins are preserved. Never overwrite `GRUB_CMDLINE_LINUX_DEFAULT` with a bare string.
+- **Panic recovery, boot timeout, and `efi_pstore`:** set `kernel.panic = 10` (must be greater than `0`), `kernel.panic_on_oops = 1`, and `GRUB_RECORDFAIL_TIMEOUT=5` (or `0`) in drop-in files. Verify `efi_pstore` is active, and inspect both `/sys/fs/pstore` and `/var/lib/systemd/pstore`. Files may be flat, compressed, or kernel-named. An empty directory does not prove there was no crash.
+- **Known DRAM-less controller risks:** flag PCI IDs `fe19:0001` (TenaFe TC2200 or TC2201) and `1987:5027` (Phison PS5027-E27T) as elevated risk for idle hangs, link errors, and timeouts unless APST, HMB, ASPM, and port PM are all disabled.
+- **Hardware-replacement reversal criteria:** if `AER: Correctable` errors with `RxErr` or `nvme` timeouts or resets persist after booting with APST, HMB, PCIe ASPM, and PCIe port PM confirmed disabled, replace the SSD or test it in an alternate M.2 slot.
+
+Apply these additional evidence limits during diagnosis:
+
+- A journal gap or truncated log alone does **not** prove a shutdown, power loss, or kernel hang. Check boot identity, persistent logging, suspend and resume records, and independent observations. Distinguish an unreachable network from a stopped machine.
+- Check the host's actual panic and `kexec` path and `crash_kexec_post_notifiers` setting. Do not disable a tested `kdump` setup by default. Mark an untested capture kernel as unverified. A running service is not dump evidence.
+- Inventory `/dev/watchdog*` and `/sys/class/watchdog/*/identity`. A loaded module or systemd timeout alone does not prove a bound hardware watchdog.
+- Apply only supported sysctl keys. Panic-on-oops and lockup settings trade availability for integrity and can cause reboot loops. Leave `softlockup_panic` and `hung_task_panic` off unless evidence and policy justify enabling them.
+- Preserve service-critical mount dependencies in `/etc/fstab`, and do not label a mitigation as a proven root cause without supporting evidence.
 
 For risky recovery verification, agree on the expected reboot/dump, preserve the pre-test boot ID, and record the observed new boot ID and crash artifact. Ping, a configuration file or a service status alone is insufficient. Never deliberately suspend or panic a remote host merely to test the skill.
 
